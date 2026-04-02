@@ -1,0 +1,160 @@
+{
+  "name": "Project 3 - Reminder Mail from Google Sheet",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "cronExpression", "expression": "0 9 * * 1-5" }] }
+      },
+      "id": "p3-001",
+      "name": "Trigger 9AM Weekdays",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [60, 300],
+      "notes": "Runs Monday-Friday at 9:00 AM"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "documentId": { "__rl": true, "value": "YOUR_SHEET_ID", "mode": "id" },
+        "sheetName": { "__rl": true, "value": "Sheet1", "mode": "name" },
+        "filtersUI": { "values": [{ "lookupColumn": "Followup_Status", "lookupValue": "Pending" }] },
+        "options": { "returnFirstMatch": false }
+      },
+      "id": "p3-002",
+      "name": "Get All Pending Followups",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.2,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $input.all();\nconst today = new Date().toISOString().split('T')[0];\n\nconst dueRows = rows.filter(r => {\n  const followupDate = r.json.Next_Followup_Date || '';\n  const count = parseInt(r.json.Followup_Count || '0');\n  const email = r.json.Email_Address || '';\n  return followupDate <= today && count < 3 && email.includes('@');\n});\n\nreturn dueRows.map(r => r.json);"
+      },
+      "id": "p3-003",
+      "name": "Filter Due Today",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "conditions": [{ "id": "c1", "leftValue": "={{ $json.Email_Address }}", "rightValue": "", "operator": { "type": "string", "operation": "notEmpty" } }],
+          "combinator": "and"
+        }
+      },
+      "id": "p3-004",
+      "name": "Has Valid Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const row = $input.item.json;\nconst count = parseInt(row.Followup_Count || '0');\nconst buyerName = row.Buyer_Name || 'Sir/Madam';\nconst company = row.Company_Name || '';\nconst country = row.Country || '';\n\nlet followupType = '';\nif (count === 0) followupType = 'first gentle follow-up';\nelse if (count === 1) followupType = 'second follow-up, slightly more urgent but still polite';\nelse followupType = 'final follow-up, mention this is your last email';\n\nconst prompt = 'Write a B2B export follow-up email. Max 120 words. Professional and warm tone.\\n\\nType: ' + followupType + '\\nRecipient: ' + buyerName + ' from ' + company + ' (' + country + ')\\nYour Company: YOUR_COMPANY_NAME\\nYour Name: YOUR_FROM_NAME\\nContext: You sent them an export inquiry email earlier and waiting for response.\\n\\nReturn ONLY JSON: {\"subject\": \"...\", \"body\": \"...\"}';\n\nconst nextDays = count === 0 ? 7 : count === 1 ? 10 : 0;\nconst nextDate = new Date();\nnextDate.setDate(nextDate.getDate() + nextDays);\n\nreturn {\n  ...row,\n  followup_count: count,\n  new_count: count + 1,\n  next_followup_date: nextDays > 0 ? nextDate.toISOString().split('T')[0] : '',\n  new_status: count >= 2 ? 'Stop' : 'Pending',\n  ai_prompt: prompt\n};"
+      },
+      "id": "p3-005",
+      "name": "Build Followup Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "Bearer YOUR_GROQ_KEY" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'llama-3.3-70b-versatile', messages: [{ role: 'user', content: $json.ai_prompt }], max_tokens: 600, temperature: 0.6 }) }}",
+        "options": { "timeout": 30000 }
+      },
+      "id": "p3-006",
+      "name": "AI Write Reminder Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1060, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const aiResp = $input.item.json;\nconst row = $('Build Followup Prompt').item.json;\n\nlet subject = 'Follow-up: ' + row.Company_Name;\nlet body = '';\n\ntry {\n  const raw = aiResp.choices[0].message.content || '';\n  const clean = raw.replace(/```json/gi,'').replace(/```/g,'').trim();\n  const parsed = JSON.parse(clean);\n  subject = parsed.subject || subject;\n  body = parsed.body || raw;\n} catch(e) {\n  body = aiResp.choices && aiResp.choices[0] ? aiResp.choices[0].message.content : 'Following up on our previous email.';\n}\n\nreturn {\n  row_number: row.Row_Number,\n  to_email: row.Email_Address,\n  email_subject: subject,\n  email_body: body,\n  new_count: row.new_count,\n  next_followup_date: row.next_followup_date,\n  new_status: row.new_status\n};"
+      },
+      "id": "p3-007",
+      "name": "Parse Reminder Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1260, 300]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.to_email }}",
+        "subject": "={{ $json.email_subject }}",
+        "emailType": "text",
+        "message": "={{ $json.email_body }}",
+        "options": {
+          "bccList": "YOUR_BCC_EMAIL"
+        }
+      },
+      "id": "p3-008",
+      "name": "Send Reminder Gmail",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": { "__rl": true, "value": "YOUR_SHEET_ID", "mode": "id" },
+        "sheetName": { "__rl": true, "value": "Sheet1", "mode": "name" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Followup_Status": "={{ $('Parse Reminder Email').item.json.new_status }}",
+            "Followup_Count": "={{ $('Parse Reminder Email').item.json.new_count }}",
+            "Next_Followup_Date": "={{ $('Parse Reminder Email').item.json.next_followup_date }}",
+            "Last_Email_Subject": "={{ $('Parse Reminder Email').item.json.email_subject }}",
+            "Last_Sent_At": "={{ new Date().toISOString() }}",
+            "Row_Number": "={{ $('Parse Reminder Email').item.json.row_number }}"
+          },
+          "matchingColumns": ["Row_Number"]
+        }
+      },
+      "id": "p3-009",
+      "name": "Update Sheet After Send",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.2,
+      "position": [1660, 300]
+    },
+    {
+      "parameters": {
+        "amount": 15,
+        "unit": "seconds"
+      },
+      "id": "p3-010",
+      "name": "Wait 15 Sec Between Emails",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1660, 480]
+    }
+  ],
+  "connections": {
+    "Trigger 9AM Weekdays": { "main": [[{ "node": "Get All Pending Followups", "type": "main", "index": 0 }]] },
+    "Get All Pending Followups": { "main": [[{ "node": "Filter Due Today", "type": "main", "index": 0 }]] },
+    "Filter Due Today": { "main": [[{ "node": "Has Valid Email?", "type": "main", "index": 0 }]] },
+    "Has Valid Email?": { "main": [[{ "node": "Build Followup Prompt", "type": "main", "index": 0 }], []] },
+    "Build Followup Prompt": { "main": [[{ "node": "AI Write Reminder Email", "type": "main", "index": 0 }]] },
+    "AI Write Reminder Email": { "main": [[{ "node": "Parse Reminder Email", "type": "main", "index": 0 }]] },
+    "Parse Reminder Email": { "main": [[{ "node": "Send Reminder Gmail", "type": "main", "index": 0 }]] },
+    "Send Reminder Gmail": { "main": [[{ "node": "Update Sheet After Send", "type": "main", "index": 0 }]] },
+    "Update Sheet After Send": { "main": [[{ "node": "Wait 15 Sec Between Emails", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Kolkata" },
+  "tags": ["Reminder", "Follow-up", "Gmail", "Google Sheets"],
+  "pinData": {}, "staticData": null, "versionId": "1"
+}
